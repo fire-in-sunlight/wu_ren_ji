@@ -1,6 +1,7 @@
 #include "WiFi.h"
 #include "config.h"
 #include "esp_wifi.h"
+#include "esp_timer.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
@@ -13,6 +14,7 @@
 #include "string.h"
 
 static const char *TAG = "WiFi";
+static int64_t g_last_rc_time_us = 0;
 
 // ==================== 状态 ====================
 static bool              g_connected = false;
@@ -70,14 +72,28 @@ static void udp_rx_task(void *pvParameters)
                            (struct sockaddr *)&from, &from_len);
         if (len <= 0) continue;
 
-        // 记住地面站地址（用于回传遥测）
-        g_remote_addr = from;
-        g_remote_addr.sin_port = htons(UDP_REMOTE_PORT);
+        // 必须严格匹配遥控数据包长度
+        if (len != sizeof(RCCommand_t)) {
+            ESP_LOGW(TAG, "Invalid RC packet length: %d", len);
+            continue;
+        }
 
-        // 解析遥控指令（简单按结构体拷贝）
-        if (len >= (int)sizeof(RCCommand_t)) {
-            xSemaphoreTake(g_rc_mutex, portMAX_DELAY);
-            memcpy(&g_last_rc, buf, sizeof(RCCommand_t));
+        // 先将 UDP 数据复制到局部变量
+        RCCommand_t command = {};
+        memcpy(&command, buf, sizeof(RCCommand_t));
+
+        // 更新遥控指令和接收时间
+        if (xSemaphoreTake(g_rc_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+
+            g_last_rc = command;
+
+            // 记录本次有效数据包的接收时间
+            g_last_rc_time_us = esp_timer_get_time();
+
+            // 记录地面站地址，用于遥测回传
+            g_remote_addr = from;
+            g_remote_addr.sin_port = htons(UDP_REMOTE_PORT);
+
             xSemaphoreGive(g_rc_mutex);
         }
     }
@@ -117,12 +133,34 @@ void WiFi_Init(void)
 
     esp_wifi_set_mode(WIFI_MODE_STA);
     esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
-    esp_wifi_start();
 
-    // 6. 创建 RC 互斥锁和 UDP 任务
+    // 6. 创建 RC 互斥锁
     g_rc_mutex = xSemaphoreCreateMutex();
-    xTaskCreatePinnedToCore(udp_rx_task, "udp_rx", 4096, NULL, 5, NULL, 0); // ← 固定在 Core 0
 
+    if (g_rc_mutex == NULL) {
+        ESP_LOGE(TAG, "RC mutex create failed!");
+        return;
+    }
+
+    // 7. 启动 WiFi
+    ESP_ERROR_CHECK(esp_wifi_start());
+
+    // 8. 创建 UDP 接收任务
+    BaseType_t task_ret = xTaskCreatePinnedToCore(
+        udp_rx_task,
+        "udp_rx",
+        4096,
+        NULL,
+        5,
+        NULL,
+        0
+    );
+
+    if (task_ret != pdPASS) {
+        ESP_LOGE(TAG, "UDP task create failed!");
+        return;
+    }
+    
     ESP_LOGI(TAG, "WiFi init done");
 }
 
@@ -133,11 +171,26 @@ bool WiFi_Is_Connected(void)
 
 bool WiFi_GetRCCommand(RCCommand_t *out)
 {
-    if (!out) return false;
-    xSemaphoreTake(g_rc_mutex, portMAX_DELAY);
-    *out = g_last_rc;
+    if (out == NULL || g_rc_mutex == NULL) {
+        return false;
+    }
+
+    if (xSemaphoreTake(g_rc_mutex, pdMS_TO_TICKS(10)) != pdTRUE) {
+        return false;
+    }
+
+    int64_t now = esp_timer_get_time();
+
+    bool valid = (g_last_rc_time_us > 0) &&
+                 (now - g_last_rc_time_us <= RC_TIMEOUT_US);
+
+    if (valid) {
+        *out = g_last_rc;
+    }
+
     xSemaphoreGive(g_rc_mutex);
-    return true;
+
+    return valid;
 }
 
 void WiFi_SendTelemetry(const Telemetry_t *tlm)

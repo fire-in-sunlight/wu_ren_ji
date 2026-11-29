@@ -44,4 +44,6 @@
 #define UDP_LOCAL_PORT  3333          // 本机监听端口（收遥控）
 #define UDP_REMOTE_PORT 3334          // 地面站端口（发遥测）
 
+#define RC_TIMEOUT_US 500000LL  // 500ms
+
 #endif
