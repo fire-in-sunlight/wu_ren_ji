@@ -31,5 +31,7 @@
     "--background-index",
     "--query-driver=**",
     "--compile-commands-dir=d:\\esp\\project\\wu_ren_ji\\build"
-  ]
+  ],
+  "idf.flashType": "UART",
+  "idf.port": "COM7"
 }

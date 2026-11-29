@@ -106,6 +106,7 @@ static void flight_task(void *pvParameters)
     RCCommand_t rc = {};
     Telemetry_t tlm = {};
     int64_t last_tlm = 0;
+    bool arm_ready = false;
 
     while (1) {
         // ---- 计时 ----
@@ -127,21 +128,70 @@ static void flight_task(void *pvParameters)
         }
 
         // ---- 2. 取遥控指令 ----
-        WiFi_GetRCCommand(&rc);
+        bool rc_valid = WiFi_GetRCCommand(&rc);
+
+        if (rc_valid) {
+            Protect_FeedRC();
+        } else {
+            // 遥控数据失效，清空控制指令
+            rc = {};
+        }
 
         // ---- 3. 处理解锁/上锁 ----
         static uint8_t last_arm = 0;
-        if (rc.arm != last_arm) {
+
+        // 遥控数据失效：立即上锁，并要求重新进行解锁操作
+        if (!rc_valid) {
+            if (Motor_is_armed()) {
+                Motor_arm_change(false);
+
+                PID_reset(&g_pid_roll);
+                PID_reset(&g_pid_pitch);
+                PID_reset(&g_pid_yaw);
+
+                ESP_LOGW(TAG, "RC lost! Motor disarmed.");
+            }
+
+            arm_ready = false;
+            last_arm = 0;
+        } else {
+
+            // 必须先收到一次明确的上锁指令，才允许重新解锁
+            if (rc.arm == 0) {
+                arm_ready = true;
+            }
+
+            // 只有经过上锁确认后，才允许上升沿解锁
+            if (arm_ready && rc.arm == 1 && last_arm == 0 && !Protect_Is_Triggered()) {
+                Motor_arm_change(true);
+                arm_ready = false;
+
+                PID_reset(&g_pid_roll);
+                PID_reset(&g_pid_pitch);
+                PID_reset(&g_pid_yaw);
+
+                ESP_LOGI(TAG, "Motor ARMED");
+            }
+
+            // 收到上锁指令，立即上锁
+            if (rc.arm == 0 && last_arm == 1) {
+                Motor_arm_change(false);
+
+                PID_reset(&g_pid_roll);
+                PID_reset(&g_pid_pitch);
+                PID_reset(&g_pid_yaw);
+
+                ESP_LOGI(TAG, "Motor DISARMED");
+            }
+
             last_arm = rc.arm;
-            Motor_arm_change(rc.arm != 0);
-            PID_reset(&g_pid_roll);
-            PID_reset(&g_pid_pitch);
-            PID_reset(&g_pid_yaw);
-            ESP_LOGI(TAG, "Motor %s", rc.arm ? "ARMED" : "DISARMED");
         }
 
-        // ---- 4. 只有解锁且遥控连接正常，才输出电机 ----
-        if (Motor_is_armed() && !Protect_Is_Triggered()) {
+        // ---- 4. 安全检测 ----
+        Protect_Update();
+
+        // ---- 5. 只有解锁且遥控连接正常，才输出电机 ----
+        if (rc_valid && Motor_is_armed() && !Protect_Is_Triggered()) {
             // 目标：当前角度归零（稳定模式）
             // 遥控的 roll/pitch/yaw 作为目标角度（-1~1 映射到 -30°~30°）
             float target_roll  = rc.roll  * 30.0f;
@@ -161,12 +211,6 @@ static void flight_task(void *pvParameters)
         } else {
             Motor_stop();
         }
-
-        // ---- 5. 安全检测 ----
-        if (WiFi_Is_Connected()) {
-            Protect_FeedRC();
-        }
-        Protect_Update();
 
         // ---- 6. 回传遥测（10Hz）----
         if (now - last_tlm > 100000) {
@@ -221,9 +265,11 @@ void Flight_Start(void)
 void Flight_GetAttitude(Attitude_t *out)
 {
     if (!out || !g_state_mutex) return;
-    xSemaphoreTake(g_state_mutex, portMAX_DELAY);
-    *out = g_attitude;
-    xSemaphoreGive(g_state_mutex);
+
+    if (xSemaphoreTake(g_state_mutex, pdMS_TO_TICKS(5)) == pdTRUE) {
+        *out = g_state.attitude;
+        xSemaphoreGive(g_state_mutex);
+    }
 }
 
 void Flight_GetState(FlightState_t *out)
