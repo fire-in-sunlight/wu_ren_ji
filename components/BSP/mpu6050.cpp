@@ -223,12 +223,13 @@ esp_err_t MPU6050_Calibrate(MPU6050_Calib_t *calib, int samples)
     return ESP_OK;
 }
 
+
 // 互补滤波姿态解算
 void Attitude_Update(Attitude_t *att,
                      float ax, float ay, float az,
                      float gx, float gy, float gz, float dt)
 {
-    if (att == NULL || dt <= 0.0f || dt > 0.2f) {
+    if (att == NULL || !isfinite(dt) || dt <= 0.0f || dt > 0.2f) {
         return;
     }
 
@@ -237,21 +238,57 @@ void Attitude_Update(Attitude_t *att,
         return;
     }
 
-    // 加速度计计算姿态角
+    // 1. 加速度计计算姿态角
     float accel_roll =
         atan2f(ay, az) * 57.2957795f;
 
     float accel_pitch =
         atan2f(-ax, sqrtf(ay * ay + az * az)) * 57.2957795f;
 
-    // 陀螺仪积分
-    att->roll += gx * dt;
-    att->pitch += gy * dt;
+    // 2. 当前姿态角转换为弧度
+    float roll_rad = att->roll * 0.0174532925f;
+    float pitch_rad = att->pitch * 0.0174532925f;
 
-    // 互补滤波
+    // 3. 陀螺仪角速度转换为欧拉角变化率
+    float sin_roll = sinf(roll_rad);
+    float cos_roll = cosf(roll_rad);
+    float sin_pitch = sinf(pitch_rad);
+    float cos_pitch = cosf(pitch_rad);
+
+    // 避免接近 ±90° 时出现数值奇异
+    if (fabsf(cos_pitch) < 0.1f) {
+        cos_pitch = (cos_pitch >= 0.0f) ? 0.1f : -0.1f;
+    }
+
+    float tan_pitch = sin_pitch / cos_pitch;
+
+    float roll_rate =
+        gx + sin_roll * tan_pitch * gy
+           + cos_roll * tan_pitch * gz;
+
+    float pitch_rate =
+        cos_roll * gy - sin_roll * gz;
+
+    // 4. 陀螺仪积分
+    float gyro_roll = att->roll + roll_rate * dt;
+    float gyro_pitch = att->pitch + pitch_rate * dt;
+
+    // 5. 互补滤波
+    const float alpha = 0.98f;
+
     att->roll =
-        0.98f * att->roll + 0.02f * accel_roll;
+        alpha * gyro_roll + (1.0f - alpha) * accel_roll;
 
     att->pitch =
-        0.98f * att->pitch + 0.02f * accel_pitch;
+        alpha * gyro_pitch + (1.0f - alpha) * accel_pitch;
+
+    // 6. Roll 角度限制到 -180° ~ 180°
+    while (att->roll > 180.0f) {
+        att->roll -= 360.0f;
+    }
+
+    while (att->roll < -180.0f) {
+        att->roll += 360.0f;
+    }
 }
+
