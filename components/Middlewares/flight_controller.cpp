@@ -14,7 +14,7 @@
 static const char *TAG = "FLIGHT";
 
 // ==================== 控制参数 ====================
-#define CONTROL_HZ           250                        // 控制频率 250Hz
+#define CONTROL_HZ           200                        // 控制频率 250Hz
 #define CONTROL_DT           (1.0f / CONTROL_HZ)
 #define CONTROL_PERIOD_MS    (1000 / CONTROL_HZ)
 
@@ -85,10 +85,19 @@ static void flight_task(void *pvParameters)
     // 2. 陀螺仪校准（保持静止！）
     ESP_LOGI(TAG, "Calibrating gyro, keep still...");
     vTaskDelay(pdMS_TO_TICKS(500));
-    MPU6050_Calibrate(&g_calib, 200);
-    ESP_LOGI(TAG, "Gyro offsets: gx=%.3f gy=%.3f gz=%.3f",
-             g_calib.gx_offset, g_calib.gy_offset, g_calib.gz_offset);
 
+    g_calib = {};
+
+    esp_err_t calib_ret = MPU6050_Calibrate(&g_calib, 200);
+
+    if (calib_ret != ESP_OK) {
+        ESP_LOGE(TAG, "Gyro calibration failed!");
+        vTaskDelete(NULL);
+        return;
+    }
+
+    ESP_LOGI(TAG, "Gyro offsets: gx=%.3f gy=%.3f gz=%.3f", g_calib.gx_offset, g_calib.gy_offset, g_calib.gz_offset);
+             
     // 3. 初始化 PID
     PID_init(&g_pid_roll);
     PID_init(&g_pid_pitch);
@@ -102,7 +111,12 @@ static void flight_task(void *pvParameters)
     Protect_Init();
 
     // 6. 主循环
+    // 6. 主循环
     int64_t last_time = esp_timer_get_time();
+
+    TickType_t last_wake_time = xTaskGetTickCount();
+    const TickType_t control_period_ticks = pdMS_TO_TICKS(CONTROL_PERIOD_MS);
+
     RCCommand_t rc = {};
     Telemetry_t tlm = {};
     int64_t last_tlm = 0;
@@ -236,7 +250,7 @@ static void flight_task(void *pvParameters)
             xSemaphoreGive(g_state_mutex);
         }
 
-        vTaskDelay(pdMS_TO_TICKS(CONTROL_PERIOD_MS));
+        vTaskDelayUntil(&last_wake_time, control_period_ticks);
     }
 }
 
