@@ -19,32 +19,60 @@ void Test_MPU6050(void)
 {
     ESP_LOGI(TAG, "==== MPU6050 Test ====");
 
-    if (MPU6050_Init() != ESP_OK) {
-        ESP_LOGE(TAG, "MPU6050 init failed!");
+    // 1. 初始化
+    esp_err_t ret = MPU6050_Init();
+
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "MPU6050 init failed: %s",
+                 esp_err_to_name(ret));
         return;
     }
 
-    MPU6050_Calib_t calib;
-    ESP_LOGI(TAG, "Calibrating gyro, keep still...");
-    vTaskDelay(pdMS_TO_TICKS(500));
-    MPU6050_Calibrate(&calib, 200);
-    ESP_LOGI(TAG, "Offsets: gx=%.3f gy=%.3f gz=%.3f",
-             calib.gx_offset, calib.gy_offset, calib.gz_offset);
+    // 2. 校准
+    MPU6050_Calib_t calib = {};
 
+    ESP_LOGI(TAG, "Keep MPU6050 still for calibration...");
+    vTaskDelay(pdMS_TO_TICKS(1000));
+
+    ret = MPU6050_Calibrate(&calib, 200);
+
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "MPU6050 calibration failed: %s",
+                 esp_err_to_name(ret));
+        return;
+    }
+
+    ESP_LOGI(TAG, "Offsets: gx=%.3f gy=%.3f gz=%.3f",
+             calib.gx_offset,
+             calib.gy_offset,
+             calib.gz_offset);
+
+    // 3. 姿态测试
     Attitude_t att = {};
     int64_t last = esp_timer_get_time();
 
-    for (int i = 0; i < 300; i++) {   // 跑 30 秒左右（100Hz × 300）
-        MPU6050_RawData_t raw;
-        if (MPU6050_ReadRaw(&raw) != ESP_OK) {
-            ESP_LOGE(TAG, "ReadRaw failed");
+    for (int i = 0; i < 500; i++) {
+        MPU6050_RawData_t raw = {};
+
+        ret = MPU6050_ReadRaw(&raw);
+
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "ReadRaw failed: %s",
+                     esp_err_to_name(ret));
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
 
-        float ax, ay, az, gx, gy, gz;
-        MPU6050_Convert(&raw, &ax, &ay, &az, &gx, &gy, &gz);
+        float ax, ay, az;
+        float gx, gy, gz;
 
+        MPU6050_Convert(
+            &raw,
+            &ax, &ay, &az,
+            &gx, &gy, &gz
+        );
+
+        // 减去陀螺仪零偏
         gx -= calib.gx_offset;
         gy -= calib.gy_offset;
         gz -= calib.gz_offset;
@@ -53,10 +81,21 @@ void Test_MPU6050(void)
         float dt = (now - last) / 1000000.0f;
         last = now;
 
-        Attitude_Update(&att, ax, ay, az, gx, gy, gz, dt);
+        Attitude_Update(
+            &att,
+            ax, ay, az,
+            gx, gy, gz,
+            dt
+        );
 
-        printf("Roll=%7.2f  Pitch=%7.2f  |  gx=%6.2f gy=%6.2f gz=%6.2f\n",
-               att.roll, att.pitch, gx, gy, gz);
+        printf(
+            "ACC[g] X=%6.3f Y=%6.3f Z=%6.3f | "
+            "GYRO[dps] X=%7.2f Y=%7.2f Z=%7.2f | "
+            "Roll=%7.2f Pitch=%7.2f\n",
+            ax, ay, az,
+            gx, gy, gz,
+            att.roll, att.pitch
+        );
 
         vTaskDelay(pdMS_TO_TICKS(10));
     }
